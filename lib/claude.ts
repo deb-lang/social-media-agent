@@ -472,6 +472,222 @@ function systemBlocks(): Anthropic.TextBlockParam[] {
   ];
 }
 
+// ─── Length limits ──────────────────────────────────────
+// zodOutputFormat() can't give string maxLength to Anthropic's grammar: it
+// strips the limit and only leaves it as a hint in the field description.
+// So Claude can write past a limit, and Zod then rejects the WHOLE post
+// after the fact ("Too big: expected string to have <=220 characters").
+// Three layers keep one long field from failing a post:
+//   1. every limit is stated plainly in the prompt (lengthLimitLines),
+//   2. if a field still runs long, Claude shortens just those fields once,
+//   3. if it is STILL long, prose fields are cut at a sentence/word break
+//      and the cut is logged. Stats, URLs and sources are never cut: those
+//      fail loudly as before, because a cut number or citation is worse.
+
+type JsonNode = { [key: string]: unknown };
+type Path = PropertyKey[];
+
+/** Lines like "- content.slides[problem].body: at most 220 characters". */
+export function lengthLimitLines(schema: z.ZodType): string[] {
+  const out: string[] = [];
+  const walk = (node: unknown, path: string) => {
+    if (!node || typeof node !== "object") return;
+    const n = node as JsonNode;
+    if (n.type === "string" && typeof n.maxLength === "number" && path) {
+      out.push(`- ${path}: at most ${n.maxLength} characters`);
+    }
+    const props = n.properties as Record<string, unknown> | undefined;
+    if (props) {
+      for (const [k, v] of Object.entries(props)) walk(v, path ? `${path}.${k}` : k);
+    }
+    if (n.items) walk(n.items, `${path}[]`);
+    for (const key of ["anyOf", "oneOf"]) {
+      const branches = n[key];
+      if (!Array.isArray(branches)) continue;
+      for (const b of branches) {
+        // Name each union branch by its literal tag (kind / template).
+        const bp = (b as JsonNode)?.properties as Record<string, JsonNode> | undefined;
+        const tag = bp ? Object.values(bp).find((p) => typeof p?.const === "string")?.const : undefined;
+        const label = typeof tag === "string"
+          ? path.endsWith("[]") ? `${path.slice(0, -2)}[${tag}]` : `${path}(${tag})`
+          : path;
+        walk(b, label);
+      }
+    }
+  };
+  walk(z.toJSONSchema(schema, { target: "draft-2020-12" }), "");
+  return [...new Set(out)];
+}
+
+function getAt(obj: unknown, path: Path): unknown {
+  return path.reduce<unknown>(
+    (o, k) => (o && typeof o === "object" ? (o as Record<PropertyKey, unknown>)[k] : undefined),
+    obj
+  );
+}
+
+function setAt(obj: unknown, path: Path, value: unknown): void {
+  const parent = getAt(obj, path.slice(0, -1));
+  if (parent && typeof parent === "object") {
+    (parent as Record<PropertyKey, unknown>)[path[path.length - 1]] = value;
+  }
+}
+
+interface TooLong { path: Path; max: number; text: string }
+
+/** The issues, if EVERY one is a too-long string; otherwise null. */
+function tooLongFields(issues: z.core.$ZodIssue[], raw: unknown): TooLong[] | null {
+  const out: TooLong[] = [];
+  for (const i of issues) {
+    if (i.code !== "too_big" || i.origin !== "string") return null;
+    const text = getAt(raw, i.path);
+    if (typeof text !== "string") return null;
+    out.push({ path: i.path, max: Number(i.maximum), text });
+  }
+  return out.length ? out : null;
+}
+
+/** Layer 2: one cheap call that rewrites only the too-long fields. */
+async function shortenFields(raw: unknown, fields: TooLong[], label: string): Promise<void> {
+  const list = fields
+    .map((f, n) => `${n + 1}. Limit ${f.max} characters (now ${f.text.length}):\n${f.text}`)
+    .join("\n\n");
+  try {
+    const res = await client().messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: 2048,
+      thinking: { type: "adaptive" },
+      output_config: {
+        effort: "low",
+        format: {
+          type: "json_schema",
+          schema: {
+            type: "object",
+            properties: { fields: { type: "array", items: { type: "string" } } },
+            required: ["fields"],
+            additionalProperties: false,
+          },
+        },
+      },
+      system: systemBlocks(),
+      messages: [{
+        role: "user",
+        content:
+          `These fields from a LinkedIn post are too long for the slide. Rewrite each one so it fits its limit, counting every character including spaces. Aim for 10% under the limit. Keep the meaning, and keep every number, name, source and URL exactly as written. Same voice. Return the rewritten fields in the same order.\n\n${list}`,
+      }],
+    } as Anthropic.MessageCreateParamsNonStreaming);
+    const block = res.content.find((b) => b.type === "text");
+    const parsed = block && block.type === "text" ? JSON.parse(block.text) : null;
+    const rewritten: unknown[] = Array.isArray(parsed?.fields) ? parsed.fields : [];
+    fields.forEach((f, n) => {
+      const t = rewritten[n];
+      if (typeof t === "string" && t.trim().length > 0) setAt(raw, f.path, t.trim());
+    });
+    console.log(`[claude:${label}] shortened ${fields.length} long field(s): ${fields.map((f) => f.path.join(".")).join(", ")}`);
+  } catch (err) {
+    console.warn(`[claude:${label}] shorten pass failed (falling back to trim):`, err);
+  }
+}
+
+// Factual fields: never cut. A cut stat, link or citation must fail loudly.
+const NEVER_TRIM = new Set([
+  "url", "source", "author", "authorName", "attribution", "role",
+  "stat", "value", "prefix", "suffix", "heroValue", "heroDelta", "delta", "n",
+]);
+
+/** Layer 3: cut at the last sentence end, else the last word break. */
+export function trimToLimit(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  const floor = Math.floor(max * 0.6);
+  const sentenceEnd = Math.max(cut.lastIndexOf(". "), cut.lastIndexOf("! "), cut.lastIndexOf("? "));
+  if (sentenceEnd >= floor) return cut.slice(0, sentenceEnd + 1);
+  if (/[.!?]$/.test(cut) && text[max] === " ") return cut;
+  const space = cut.lastIndexOf(" ");
+  if (space >= floor) return cut.slice(0, space).replace(/[\s,;:\-–—(]+$/, "");
+  return cut.trimEnd();
+}
+
+function formatIssues(issues: z.core.$ZodIssue[]): string {
+  return issues.map((i) => `  - ${i.path.map(String).join(".")}: ${i.message}`).join("\n");
+}
+
+/**
+ * Structured-output call that survives over-long fields. Same request as
+ * messages.parse() with zodOutputFormat(), but we validate ourselves so a
+ * too-long field can be repaired instead of failing the whole post.
+ */
+async function generateStructured<S extends z.ZodType>(opts: {
+  label: string;
+  schema: S;
+  maxTokens: number;
+  userMessage: string;
+}): Promise<{ data: z.infer<S>; usage: Anthropic.Usage }> {
+  const { label, schema } = opts;
+  const limits = lengthLimitLines(schema);
+  const content = limits.length
+    ? `${opts.userMessage}\n\n# LENGTH LIMITS (hard: a field over its limit gets the post rejected; count every character, spaces included)\n${limits.join("\n")}`
+    : opts.userMessage;
+
+  const t0 = Date.now();
+  const res = await client().messages.create({
+    model: CLAUDE_MODEL,
+    max_tokens: opts.maxTokens,
+    thinking: { type: "adaptive" },
+    output_config: {
+      effort: "high",
+      format: { type: "json_schema", schema: zodOutputFormat(schema).schema },
+    },
+    system: systemBlocks(),
+    messages: [{ role: "user", content }],
+  } as Anthropic.MessageCreateParamsNonStreaming);
+  console.log(`[claude:${label}] returned in ${((Date.now() - t0) / 1000).toFixed(1)}s · stop=${res.stop_reason} · in=${res.usage?.input_tokens} out=${res.usage?.output_tokens}`);
+
+  const block = res.content.find((b) => b.type === "text");
+  if (!block || block.type !== "text") {
+    throw new Error(`Claude returned no parsed_output for ${label} (stop_reason=${res.stop_reason})`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(block.text);
+  } catch (err) {
+    throw new Error(`Failed to parse structured output as JSON for ${label} (stop_reason=${res.stop_reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let result = schema.safeParse(raw);
+
+  // Layer 2: Claude shortens just the long fields.
+  let long = result.success ? null : tooLongFields(result.error.issues, raw);
+  if (long) {
+    await shortenFields(raw, long, label);
+    result = schema.safeParse(raw);
+  }
+
+  // Layer 3: trim prose fields that are still long.
+  long = result.success ? null : tooLongFields(result.error.issues, raw);
+  if (long && long.every((f) => !NEVER_TRIM.has(String(f.path[f.path.length - 1])) && f.max >= 40)) {
+    for (const f of long) {
+      setAt(raw, f.path, trimToLimit(f.text, f.max));
+      console.warn(`[claude:${label}] trimmed ${f.path.join(".")} from ${f.text.length} to ${f.max} max chars`);
+    }
+    result = schema.safeParse(raw);
+  }
+
+  if (!result.success) {
+    throw new Error(
+      `Failed to parse structured output: ${label}\nValidation issues:\n${formatIssues(result.error.issues)}`
+    );
+  }
+  return { data: result.data, usage: res.usage };
+}
+
+function cacheHitsOf(usage: Anthropic.Usage) {
+  return {
+    read: usage.cache_read_input_tokens ?? 0,
+    create: usage.cache_creation_input_tokens ?? 0,
+  };
+}
+
 // ─── Generation ─────────────────────────────────────────
 
 export async function generateImagePost(ctx: GenerationContext): Promise<{
@@ -480,32 +696,13 @@ export async function generateImagePost(ctx: GenerationContext): Promise<{
 }> {
   if (ctx.format !== "image") throw new Error("generateImagePost requires format='image'");
   console.log(`[claude:image] starting · category=${ctx.category} · approved_stats=${ctx.approvedStats.length} · external=${ctx.externalStats?.length ?? 0}`);
-  const t0 = Date.now();
-  const res = await client().messages.parse({
-    model: CLAUDE_MODEL,
-    max_tokens: 4096,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: "high",
-      format: zodOutputFormat(ImagePostSchema),
-    },
-    system: systemBlocks(),
-    messages: [{ role: "user", content: buildUserMessage(ctx) }],
-  } as Anthropic.MessageCreateParamsNonStreaming);
-  console.log(`[claude:image] returned in ${((Date.now() - t0)/1000).toFixed(1)}s · stop=${res.stop_reason} · parsed=${res.parsed_output ? 'ok' : 'NULL'} · in=${res.usage?.input_tokens} out=${res.usage?.output_tokens}`);
-
-  // The SDK's zodOutputFormat auto-parses res.parsed_output as the Zod type.
-  if (!res.parsed_output) {
-    throw new Error(`Claude returned no parsed_output for image post (stop_reason=${res.stop_reason})`);
-  }
-  const parsed = res.parsed_output as ImagePost;
-  return {
-    post: parsed,
-    cacheHits: {
-      read: res.usage.cache_read_input_tokens ?? 0,
-      create: res.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+  const { data, usage } = await generateStructured({
+    label: "image",
+    schema: ImagePostSchema,
+    maxTokens: 4096,
+    userMessage: buildUserMessage(ctx),
+  });
+  return { post: data, cacheHits: cacheHitsOf(usage) };
 }
 
 export async function generateCarouselPost(ctx: GenerationContext): Promise<{
@@ -513,36 +710,16 @@ export async function generateCarouselPost(ctx: GenerationContext): Promise<{
   cacheHits: { read: number; create: number };
 }> {
   if (ctx.format !== "carousel") throw new Error("generateCarouselPost requires format='carousel'");
-  // Use messages.parse() (same path as image post) instead of streaming.
-  // Streaming added complexity + transient grammar-compilation flakes for
-  // marginal benefit. SDK's auto-retry (5x) covers transient 5xx.
-  // max_tokens 8192 needed for 3-5 slides + caption + hashtags + thinking budget.
+  // Non-streaming. max_tokens 8192 covers 3-5 slides + caption + hashtags +
+  // thinking. SDK's auto-retry (5x) covers transient 5xx.
   console.log(`[claude:carousel] starting · category=${ctx.category} · approved_stats=${ctx.approvedStats.length} · external=${ctx.externalStats?.length ?? 0}`);
-  const t0 = Date.now();
-  const res = await client().messages.parse({
-    model: CLAUDE_MODEL,
-    max_tokens: 8192,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: "high",
-      format: zodOutputFormat(CarouselPostSchema),
-    },
-    system: systemBlocks(),
-    messages: [{ role: "user", content: buildUserMessage(ctx) }],
-  } as Anthropic.MessageCreateParamsNonStreaming);
-  console.log(`[claude:carousel] returned in ${((Date.now() - t0)/1000).toFixed(1)}s · stop=${res.stop_reason} · parsed=${res.parsed_output ? 'ok' : 'NULL'} · in=${res.usage?.input_tokens} out=${res.usage?.output_tokens}`);
-
-  if (!res.parsed_output) {
-    throw new Error(`Claude returned no parsed_output for carousel (stop_reason=${res.stop_reason})`);
-  }
-  const parsed = res.parsed_output as CarouselPost;
-  return {
-    post: parsed,
-    cacheHits: {
-      read: res.usage.cache_read_input_tokens ?? 0,
-      create: res.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+  const { data, usage } = await generateStructured({
+    label: "carousel",
+    schema: CarouselPostSchema,
+    maxTokens: 8192,
+    userMessage: buildUserMessage(ctx),
+  });
+  return { post: data, cacheHits: cacheHitsOf(usage) };
 }
 
 // ─── V2 generation (template-driven HTML rendering) ──────
@@ -588,34 +765,16 @@ export async function generateImagePostV2(opts: GenerateImageV2Opts): Promise<{
 }> {
   if (opts.format !== "image") throw new Error("generateImagePostV2 requires format='image'");
   console.log(`[claude:imageV2] starting · template=${opts.preselectedTemplate} · tone=${opts.preselectedTone ?? "—"} · category=${opts.category}`);
-  const t0 = Date.now();
   // Single-template schema instead of the full discriminated union — keeps
   // Anthropic's compiled JSON-schema grammar small. The caller already knows
   // which template to fill, so the union adds no value here.
-  const perTemplateSchema = imagePostSchemaFor(opts.preselectedTemplate);
-  const res = await client().messages.parse({
-    model: CLAUDE_MODEL,
-    max_tokens: 4096,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: "high",
-      format: zodOutputFormat(perTemplateSchema),
-    },
-    system: systemBlocks(),
-    messages: [{ role: "user", content: buildV2UserMessage(opts) }],
-  } as Anthropic.MessageCreateParamsNonStreaming);
-  console.log(`[claude:imageV2] returned in ${((Date.now() - t0)/1000).toFixed(1)}s · stop=${res.stop_reason} · parsed=${res.parsed_output ? 'ok' : 'NULL'}`);
-
-  if (!res.parsed_output) {
-    throw new Error(`Claude returned no parsed_output for image V2 (stop_reason=${res.stop_reason})`);
-  }
-  return {
-    post: res.parsed_output as ImagePostV2,
-    cacheHits: {
-      read: res.usage.cache_read_input_tokens ?? 0,
-      create: res.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+  const { data, usage } = await generateStructured({
+    label: "imageV2",
+    schema: imagePostSchemaFor(opts.preselectedTemplate),
+    maxTokens: 4096,
+    userMessage: buildV2UserMessage(opts),
+  });
+  return { post: data as ImagePostV2, cacheHits: cacheHitsOf(usage) };
 }
 
 export async function generateCarouselPostV2(ctx: GenerationContext): Promise<{
@@ -624,30 +783,13 @@ export async function generateCarouselPostV2(ctx: GenerationContext): Promise<{
 }> {
   if (ctx.format !== "carousel") throw new Error("generateCarouselPostV2 requires format='carousel'");
   console.log(`[claude:carouselV2] starting · category=${ctx.category}`);
-  const t0 = Date.now();
-  const res = await client().messages.parse({
-    model: CLAUDE_MODEL,
-    max_tokens: 8192,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: "high",
-      format: zodOutputFormat(CarouselPostV2Schema),
-    },
-    system: systemBlocks(),
-    messages: [{ role: "user", content: buildV2UserMessage(ctx, true) }],
-  } as Anthropic.MessageCreateParamsNonStreaming);
-  console.log(`[claude:carouselV2] returned in ${((Date.now() - t0)/1000).toFixed(1)}s · stop=${res.stop_reason} · parsed=${res.parsed_output ? 'ok' : 'NULL'}`);
-
-  if (!res.parsed_output) {
-    throw new Error(`Claude returned no parsed_output for carousel V2 (stop_reason=${res.stop_reason})`);
-  }
-  return {
-    post: res.parsed_output as CarouselPostV2,
-    cacheHits: {
-      read: res.usage.cache_read_input_tokens ?? 0,
-      create: res.usage.cache_creation_input_tokens ?? 0,
-    },
-  };
+  const { data, usage } = await generateStructured({
+    label: "carouselV2",
+    schema: CarouselPostV2Schema,
+    maxTokens: 8192,
+    userMessage: buildV2UserMessage(ctx, true),
+  });
+  return { post: data, cacheHits: cacheHitsOf(usage) };
 }
 
 // ─── Self-review pass ─────────────────────────────────
