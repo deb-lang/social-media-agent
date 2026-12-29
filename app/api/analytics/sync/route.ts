@@ -25,6 +25,7 @@ import {
   type PublerAnalyticsPost,
 } from "@/lib/publer";
 import { notifyAnalyticsSyncFailed } from "@/lib/slack";
+import { matchPublerPosts } from "@/lib/sync-match";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
@@ -61,11 +62,14 @@ export async function POST(req: NextRequest) {
   // Pull every DB row that could be matched against Publer's response. We
   // include `approved` so a post that's been approved but isn't yet in
   // Publer's published list still gets reconciled if it goes live.
+  // Rows WITHOUT publer_post_id are included on purpose: approve's id lookup
+  // is best-effort, and skipping those rows left live posts stuck on
+  // "scheduled" with no stats. lib/sync-match.ts matches them by text/time.
   const { data: dbPosts, error } = await sb
     .from("posts")
     .select("id, publer_post_id, caption, scheduled_for, status")
     .in("status", ["scheduled", "approved", "published"])
-    .not("publer_post_id", "is", null)
+    .order("scheduled_for", { ascending: false, nullsFirst: false })
     .limit(200);
 
   if (error) {
@@ -94,51 +98,37 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // Build two lookup maps for matching DB rows → Publer rows:
-  //   1. by old_id (Publer's scheduled-state id, which equals our publer_post_id)
-  //   2. by exact caption text (for posts where Publer didn't preserve old_id)
-  const byOldId = new Map<string, PublerAnalyticsPost>();
-  const byText = new Map<string, PublerAnalyticsPost>();
-  for (const p of publerPosts) {
-    if (p.old_id) byOldId.set(p.old_id, p);
-    if (p.text) byText.set(p.text.trim(), p);
-  }
+  const matches = matchPublerPosts(
+    dbRows.map((r) => ({
+      id: r.id as string,
+      publer_post_id: (r.publer_post_id as string | null) ?? null,
+      caption: (r.caption as string | null) ?? null,
+      scheduled_for: (r.scheduled_for as string | null) ?? null,
+    })),
+    publerPosts
+  );
 
   let synced = 0;
   let failed = 0;
   let flippedToPublished = 0;
+  let idsBackfilled = 0;
+  const unmatched: string[] = [];
   const errors: string[] = [];
 
   for (const row of dbRows) {
     try {
-      const ourId = row.publer_post_id as string;
-      let match = byOldId.get(ourId);
-      if (!match) {
-        // Fallback: match by full caption text — we strip hashtags + UTM
-        // when storing caption so do a flexible startswith check too.
-        const captionLines = ((row.caption as string) ?? "").trim();
-        match = byText.get(captionLines);
-        if (!match) {
-          // Loose match: Publer truncates display text but full text matches
-          // on substring with our stored caption
-          for (const p of publerPosts) {
-            if (
-              p.text &&
-              captionLines &&
-              p.text.trim().startsWith(captionLines.slice(0, 120).trim())
-            ) {
-              match = p;
-              break;
-            }
-          }
+      const hit = matches.get(row.id as string);
+      if (!hit) {
+        // No Publer match: not published yet, or outside the 90-day window.
+        // Not a failure. A post whose slot is over an hour past is reported,
+        // so one stuck on "scheduled" shows up in the sync result.
+        const due = row.scheduled_for ? new Date(row.scheduled_for as string).getTime() : NaN;
+        if (row.status !== "published" && due < now.getTime() - 3_600_000) {
+          unmatched.push((row.id as string).slice(0, 8));
         }
-      }
-
-      if (!match) {
-        // No Publer match — post may not have published yet, or it's outside
-        // our 90-day window. Not a failure, just nothing to update.
         continue;
       }
+      const match = hit.post;
 
       const a = match.analytics ?? {};
       const updates: Record<string, unknown> = {
@@ -168,8 +158,13 @@ export async function POST(req: NextRequest) {
       // already set.
       if (match.state === "published" && row.status !== "published") {
         updates.status = "published";
-        updates.published_at = new Date().toISOString();
+        updates.published_at = match.scheduled_at || new Date().toISOString();
         flippedToPublished += 1;
+      }
+      // Save Publer's id so later syncs match on id, not text/time.
+      if (!row.publer_post_id && hit.by !== "id") {
+        updates.publer_post_id = String(match.old_id ?? match.id);
+        idsBackfilled += 1;
       }
       if (match.post_link) {
         updates.published_url = match.post_link;
@@ -196,6 +191,9 @@ export async function POST(req: NextRequest) {
     failed,
     total: dbRows.length,
     flipped_to_published: flippedToPublished,
+    ids_backfilled: idsBackfilled,
+    unmatched: unmatched.length,
+    unmatched_ids: unmatched.slice(0, 20),
     publer_posts_in_window: publerPosts.length,
     window: { from, to },
   });
